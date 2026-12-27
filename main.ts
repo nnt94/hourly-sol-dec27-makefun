@@ -1,5 +1,5 @@
-// Rubberband Guard — a deterministic paper-trading bot for make.fun's
-// solana-bars-1h template (agent-fun/bars-replay/v1).
+// Rubberband Guard v2 — a deterministic paper-trading bot for
+// make.fun's solana-bars-1h template (agent-fun/bars-replay/v1).
 //
 // Idea, in one line: buy stretched dips only while a symbol is ranging,
 // let a breakout guard take over when the range actually breaks upward,
@@ -19,6 +19,19 @@
 //  * The drawdown brake is the seatbelt between the two: as equity
 //    falls from its peak, new exposure is scaled down in steps, and
 //    past a hard threshold the book is flattened for a cooldown.
+//
+// What v2 changes, and why (simulator sweeps on the dev window plus
+// synthetic 72-bar regimes, compared against buy-and-hold):
+//  * Exposure caps raised a step in every regime except a strong rise
+//    (0.12/0.30/0.85 -> 0.15/0.40/0.90). V1 sat at ~6% average
+//    exposure on dev and left mild-up windows under-invested; the
+//    higher caps improved dev PnL and mild-up medians while the
+//    falling-regime medians stayed far ahead of buy-and-hold, which
+//    is the prize gate. Faster reviews (3-4h) were tested and
+//    rejected: they only added churn and fees.
+//  * Mean-reversion exits wait for z >= +0.10 instead of -0.15, so a
+//    harvested dip is held through the middle of the range instead of
+//    being sold at the first snap back toward the mean.
 
 import { createInterface } from "node:readline";
 
@@ -30,7 +43,7 @@ const MAX_NAMES = 4;          // 4 x 25% cap can still reach full exposure
 const WEIGHT_CAP = 0.24;      // stay a hair under the 25% harness cap
 const MR_Z_ENTRY = -1.35;     // dip must be this stretched to buy
 const MR_Z_FLOOR = -2.35;     // deeper than this is a falling knife, skip
-const MR_Z_EXIT = -0.15;      // rubber band snapped back: take profit
+const MR_Z_EXIT = 0.1;        // v2: hold through the range middle
 const MR_Z_FAIL = -2.6;       // held dip kept stretching: admit failure
 const RANGE_EFF_MAX = 0.32;   // efficiency ratio ceiling for "ranging"
 const BREAK_RET6 = 0.02;      // 6h return needed to call it a breakout
@@ -43,7 +56,6 @@ const PROBE_USD = 60;         // tiny round trip, fees are cents
 const PROBE_TARGET_FILLS = 11; // guardrail is 8 trades; keep a margin
 const SLIPPAGE_BPS = 120;
 
-type Bar = { symbol: string; t: number; o: string; h: string; l: string; c: string };
 type Pos = { symbol: string; qty: string; cost_quote_units: string };
 type Account = { cash_quote_units: string; positions: Pos[]; equity_quote_units: string };
 type Order =
@@ -171,12 +183,15 @@ function signalFor(symbol: string): Signal | null {
 // Universe regime sets the exposure ceiling: the median symbol's 12h
 // return says whether this is a tape to lean into, harvest carefully,
 // or mostly sit out. Twelve hours, not twenty-four: in a 72-bar final
-// a day-old regime read is ancient history.
+// a day-old regime read is ancient history. V2 caps sit one step above
+// v1 in the cautious regimes: the prize gate is beating buy-and-hold,
+// and in falling tapes that gate is cleared by a wide margin even at
+// these caps, while in flat-to-mildly-up tapes v1 was under-invested.
 function exposureCap(): number {
   const med = universeMedian12();
-  if (med <= -0.03) return 0.12;
-  if (med <= 0) return 0.3;
-  if (med <= 0.02) return 0.85;
+  if (med <= -0.03) return 0.15;
+  if (med <= 0) return 0.4;
+  if (med <= 0.02) return 0.9;
   return 1.0;
 }
 
@@ -188,13 +203,6 @@ function brakeScale(equity: number): number {
   if (dd >= 0.06) return 0.35;
   if (dd >= 0.03) return 0.65;
   return 1;
-}
-
-function positionValue(pos: Pos): number {
-  const c = closes.get(pos.symbol) ?? [];
-  const last = c[c.length - 1] ?? 0;
-  const qty = Number(pos.qty) / 10 ** (qtyScale.get(pos.symbol) ?? 6);
-  return qty * last;
 }
 
 function decide(account: Account): Order[] {
@@ -355,8 +363,7 @@ function decide(account: Account): Order[] {
     if (held.has(sig.symbol)) return; // no top-up churn; entry size stands
     const weight = Math.min(WEIGHT_CAP, (cap * raw[i]) / rawSum);
     const targetUsd = weight * equity;
-    const currentUsd = 0;
-    const buyUsd = Math.min(targetUsd - currentUsd, cashLeft);
+    const buyUsd = Math.min(targetUsd, cashLeft);
     if (buyUsd >= Math.max(25, equity * 0.02)) {
       const c = closes.get(sig.symbol) ?? [];
       orders.push({
