@@ -37,7 +37,7 @@ How much is deployed follows the universe: the median symbol's
 trailing return sets an exposure ceiling from mostly-cash in a
 falling tape to fully invested in a rising one. Positions are sized
 by inverse volatility under the 25% per-symbol cap, reviewed every
-four hours, with hourly exits — a hard stop, the trailing exit, and
+six hours, with hourly exits — a hard stop, the trailing exit, and
 mean-reversion take-profit and failure lines. Over it all sits a
 drawdown brake: as equity falls from its peak, new exposure scales
 down in steps, and past a 10% drawdown the book flattens and cools

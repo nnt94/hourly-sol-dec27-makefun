@@ -24,20 +24,20 @@ import { createInterface } from "node:readline";
 
 // ---- Tunable constants (all dimensionless; prices are log ratios) ----
 const LOOKBACK = 18;          // range / z-score window, hours
-const MIN_BARS = 13;          // first bar index that may trade
-const REVIEW_EVERY = 4;       // hours between target-weight reviews
+const MIN_BARS = 9;           // first bar index that may trade
+const REVIEW_EVERY = 6;       // hours between target-weight reviews
 const MAX_NAMES = 4;          // 4 x 25% cap can still reach full exposure
 const WEIGHT_CAP = 0.24;      // stay a hair under the 25% harness cap
-const MR_Z_ENTRY = -1.05;     // dip must be this stretched to buy
+const MR_Z_ENTRY = -1.35;     // dip must be this stretched to buy
 const MR_Z_FLOOR = -2.35;     // deeper than this is a falling knife, skip
 const MR_Z_EXIT = -0.15;      // rubber band snapped back: take profit
 const MR_Z_FAIL = -2.6;       // held dip kept stretching: admit failure
-const RANGE_EFF_MAX = 0.4;    // efficiency ratio ceiling for "ranging"
-const BREAK_RET6 = 0.014;     // 6h return needed to call it a breakout
-const TREND_RET12 = 0.03;     // 12h return for trend continuation
+const RANGE_EFF_MAX = 0.32;   // efficiency ratio ceiling for "ranging"
+const BREAK_RET6 = 0.02;      // 6h return needed to call it a breakout
+const TREND_RET12 = 0.045;    // 12h return for trend continuation
 const HARD_STOP = 0.94;       // -6% from entry reference, no debate
-const COOLDOWN_STOP = 5;      // bars a stopped name must sit out
-const COOLDOWN_EXIT = 2;      // bars after a normal exit
+const COOLDOWN_STOP = 8;      // bars a stopped name must sit out
+const COOLDOWN_EXIT = 6;      // bars after a normal exit
 const PROBE_FROM = 36;        // guardrail probe start bar
 const PROBE_USD = 60;         // tiny round trip, fees are cents
 const PROBE_TARGET_FILLS = 11; // guardrail is 8 trades; keep a margin
@@ -119,6 +119,18 @@ function median(xs: number[]): number {
   return s[Math.floor(s.length / 2)];
 }
 
+// Median 12h return across the universe: the tape's short-term mood.
+// Mean reversion is only allowed while this is not deeply negative —
+// buying "dips" while the whole universe is falling is knife-catching,
+// whatever one symbol's z-score says.
+function universeMedian12(): number {
+  const rets = symbols
+    .map((s) => closes.get(s) ?? [])
+    .filter((c) => c.length >= MIN_BARS)
+    .map((c) => logRet(c, Math.min(12, c.length - 1)));
+  return median(rets);
+}
+
 function signalFor(symbol: string): Signal | null {
   const c = closes.get(symbol) ?? [];
   if (c.length < MIN_BARS) return null;
@@ -142,26 +154,29 @@ function signalFor(symbol: string): Signal | null {
   if (ret12 >= TREND_RET12 && last > ema(c, 12) && z >= -0.2 && z < 2.0 && eff >= 0.3) {
     return { symbol, kind: "trend", score: 1 + ret12 / Math.max(vol, 0.004), vol, z };
   }
-  // Mean reversion, only inside a proven range and only on a dip that
-  // is stretched but not in freefall (last 3h not collapsing).
-  if (eff <= RANGE_EFF_MAX && z <= MR_Z_ENTRY && z >= MR_Z_FLOOR && ret3 > -0.055) {
+  // Mean reversion, only inside a proven range, only on a dip that is
+  // stretched but not in freefall (last 3h not collapsing, 12h not in
+  // structural decline), and only while the universe itself is not
+  // falling hard.
+  if (
+    universeMedian12() > -0.035 &&
+    eff <= RANGE_EFF_MAX && z <= MR_Z_ENTRY && z >= MR_Z_FLOOR &&
+    ret3 > -0.035 && ret12 > -0.08
+  ) {
     return { symbol, kind: "mr", score: -z - eff, vol, z };
   }
   return null;
 }
 
-// Universe regime sets the exposure ceiling: the median symbol's 24h
-// (or longest available) return says whether this is a tape to lean
-// into, harvest carefully, or mostly sit out.
+// Universe regime sets the exposure ceiling: the median symbol's 12h
+// return says whether this is a tape to lean into, harvest carefully,
+// or mostly sit out. Twelve hours, not twenty-four: in a 72-bar final
+// a day-old regime read is ancient history.
 function exposureCap(): number {
-  const rets = symbols
-    .map((s) => closes.get(s) ?? [])
-    .filter((c) => c.length >= MIN_BARS)
-    .map((c) => logRet(c, Math.min(24, c.length - 1)));
-  const med = median(rets);
-  if (med <= -0.045) return 0.25;
-  if (med <= 0) return 0.55;
-  if (med <= 0.03) return 0.82;
+  const med = universeMedian12();
+  if (med <= -0.03) return 0.12;
+  if (med <= 0) return 0.3;
+  if (med <= 0.02) return 0.85;
   return 1.0;
 }
 
@@ -293,6 +308,23 @@ function decide(account: Account): Order[] {
     .sort((a, b) => b.score - a.score)
     .slice(0, MAX_NAMES);
 
+  // Hysteresis for trend holdings only: a breakout/trend name that is
+  // still above its average with a positive 12h travel keeps its berth
+  // even when it no longer tops today's signal list, so winners are
+  // not sold and rebought for a trivial score difference. Mean
+  // reversion names get no such loyalty — their exits already spoke.
+  for (const symbol of held.keys()) {
+    if (signals.length >= MAX_NAMES) break;
+    if (signals.some((s) => s.symbol === symbol)) continue;
+    const kind = entryKind.get(symbol);
+    if (kind !== "breakout" && kind !== "trend") continue;
+    const c = closes.get(symbol) ?? [];
+    const last = c[c.length - 1] ?? 0;
+    if (last > ema(c, 12) && logRet(c, 12) > 0.01) {
+      signals.push({ symbol, kind, score: 0.5, vol: volOf(c), z: rangeStats(c).z });
+    }
+  }
+
   // Held names with no live signal are sold at the review; their
   // proceeds fund buys next bar via pendingReview.
   const wanted = new Set(signals.map((s) => s.symbol));
@@ -309,17 +341,21 @@ function decide(account: Account): Order[] {
   }
   if (signals.length === 0 || cap <= 0) return orders;
 
-  // Inverse-volatility weights inside the cap: a quiet name can carry
-  // more dollars for the same hourly risk than a jumpy one. Mean
-  // reversion names are sized a little smaller than breakouts, whose
-  // whole job is to outrun buy-and-hold.
-  const raw = signals.map((s) => (s.kind === "mr" ? 0.8 : 1.15) / Math.max(s.vol, 0.004));
+  // Sizing inside the cap. Mean-reversion names are inverse-volatility
+  // weighted and kept small: they are harvesting, not leading. Breakout
+  // and trend names are weighted by signal strength instead — dividing
+  // them by volatility systematically underweights exactly the
+  // high-beta leaders that outrun equal-weight buy-and-hold.
+  const raw = signals.map((s) =>
+    s.kind === "mr" ? 0.6 / Math.max(s.vol, 0.004) : 1.3 * (1 + s.score / 12),
+  );
   const rawSum = raw.reduce((a, b) => a + b, 0);
   let cashLeft = cash * 0.985;
   signals.forEach((sig, i) => {
+    if (held.has(sig.symbol)) return; // no top-up churn; entry size stands
     const weight = Math.min(WEIGHT_CAP, (cap * raw[i]) / rawSum);
     const targetUsd = weight * equity;
-    const currentUsd = held.has(sig.symbol) ? positionValue(held.get(sig.symbol)!) : 0;
+    const currentUsd = 0;
     const buyUsd = Math.min(targetUsd - currentUsd, cashLeft);
     if (buyUsd >= Math.max(25, equity * 0.02)) {
       const c = closes.get(sig.symbol) ?? [];
